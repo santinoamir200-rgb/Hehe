@@ -1,1 +1,49 @@
-
+name: build-ps3
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+env:
+  GAME_REPO: https://github.com/somethingggggggg/Nightmare-Beginning-Enhanced
+  SDK_URL: https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-11-16/ps3dev-linux-X64.tar.gz
+  SDK_SHA256: 1d4a518cd0afc05dd75246d71ca016d8f8aa918ba3ec452ba92b865137afe054
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Acomodar carpeta del proyecto
+        run: |
+          if [ ! -f build_ps3.sh ]; then
+            for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z" -d _zip; done
+            f=$(find . -name build_ps3.sh -not -path './.git/*' | head -1)
+            [ -n "$f" ] || { echo "no encuentro build_ps3.sh"; exit 1; }
+            shopt -s dotglob; cp -r "$(dirname "$f")"/* .
+          fi
+      - name: Dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil fonts-liberation libgmp-dev libelf-dev zlib1g-dev libssl-dev
+      - name: Bajar el juego
+        run: git clone --depth 1 "$GAME_REPO" game
+      - name: Prueba del mando (PC)
+        run: |
+          sh build.sh
+          build/test_pad game
+      - name: Bajar PS3DEV
+        run: |
+          curl -sSfL --retry 3 -o ps3dev.tar.gz "$SDK_URL"
+          echo "$SDK_SHA256  ps3dev.tar.gz" | sha256sum -c -
+          mkdir sdk && tar xzf ps3dev.tar.gz -C sdk && rm ps3dev.tar.gz
+          echo "PS3DEV=$PWD/sdk/ps3dev" >> "$GITHUB_ENV"
+      - name: Compilar el .pkg
+        run: sh build_ps3.sh game
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete build-latest --cleanup-tag --yes 2>/dev/null || true
+          gh release create build-latest --title build-latest --notes "Ultimo build. Commit ${GITHUB_SHA::7}" build/nbe-ps3.pkg build/nbe-ps3.gnpdrm.pkg
