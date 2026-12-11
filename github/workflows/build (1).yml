@@ -1,0 +1,109 @@
+name: build-ps3
+on:
+  workflow_dispatch:
+    inputs:
+      url_juego:
+        description: "Link directo al zip/rar del juego (opcional)"
+        required: false
+        default: ""
+  push:
+    branches: [main, master]
+env:
+  GAME_REPO: https://github.com/somethingggggggg/Nightmare-Beginning-Enhanced
+  SDK_URL: https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-11-16/ps3dev-linux-X64.tar.gz
+  SDK_SHA256: 1d4a518cd0afc05dd75246d71ca016d8f8aa918ba3ec452ba92b865137afe054
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unar python3-pil fonts-liberation libgmp-dev libelf-dev zlib1g-dev libssl-dev
+
+      - name: Juntar archivos comprimidos (repo, release "juego" o link)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL_JUEGO: ${{ github.event.inputs.url_juego }}
+        run: |
+          mkdir -p _dl
+          # 1) zip/rar/7z subidos al repo
+          find . -path ./.git -prune -o -path ./_dl -prune -o -type f \( -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' \) -print \
+            | while read -r f; do cp "$f" _dl/; done
+          # 2) archivos adjuntos a un release con tag "juego" (para juegos de mas de 100 MB)
+          gh release download juego -D _dl --skip-existing 2>/dev/null && echo "bajado del release 'juego'" || echo "sin release 'juego'"
+          # 3) link directo puesto al correr el workflow a mano
+          if [ -n "$URL_JUEGO" ]; then
+            curl -sSfL --retry 3 -o "_dl/juego_link.bin" "$URL_JUEGO"
+          fi
+          ls -lh _dl || true
+
+      - name: Descomprimir
+        run: |
+          mkdir -p _x
+          n=0
+          for f in _dl/*; do
+            [ -f "$f" ] || continue
+            n=$((n+1))
+            echo "descomprimo $f"
+            unar -q -f -o "_x/$n" "$f" || echo "no pude descomprimir $f (sigo)"
+          done
+          # archivos que traen otro comprimido adentro (zip dentro de zip)
+          find _x -type f \( -iname '*.zip' -o -iname '*.rar' -o -iname '*.7z' \) | while read -r f; do
+            unar -q -f -o "$(dirname "$f")" "$f" || true
+          done
+
+      - name: Acomodar fuentes del port
+        run: |
+          if [ ! -f build_ps3.sh ]; then
+            f=$(find _x -name build_ps3.sh | head -1)
+            [ -n "$f" ] || { echo "no encuentro build_ps3.sh (subi el nbe-ps3-parteN-fuentes.zip)"; exit 1; }
+            shopt -s dotglob; cp -r "$(dirname "$f")"/* .
+          fi
+
+      - name: Buscar el juego
+        run: |
+          g=$(find _x -iname '*.gm82' -not -path '*/__MACOSX/*' | head -1)
+          if [ -n "$g" ]; then
+            echo "juego encontrado en: $(dirname "$g")"
+            mv "$(dirname "$g")" game
+          else
+            echo "no hay zip/rar del juego: lo bajo de $GAME_REPO"
+            git clone --depth 1 "$GAME_REPO" game
+          fi
+          ls game
+
+      - name: Prueba del mando (PC)
+        run: |
+          sh build.sh
+          build/test_pad game
+
+      - name: Bajar PS3DEV
+        run: |
+          curl -sSfL --retry 3 -o ps3dev.tar.gz "$SDK_URL"
+          echo "$SDK_SHA256  ps3dev.tar.gz" | sha256sum -c -
+          mkdir sdk && tar xzf ps3dev.tar.gz -C sdk && rm ps3dev.tar.gz
+          echo "PS3DEV=$PWD/sdk/ps3dev" >> "$GITHUB_ENV"
+
+      - name: Compilar el .pkg
+        run: sh build_ps3.sh game
+
+      - name: Subir como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: nbe-ps3-pkg
+          path: build/*.pkg
+
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete build-latest --cleanup-tag --yes 2>/dev/null || true
+          gh release create build-latest --title build-latest --notes "Ultimo build. Commit ${GITHUB_SHA::7}" build/nbe-ps3.pkg build/nbe-ps3.gnpdrm.pkg
